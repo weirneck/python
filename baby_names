@@ -1,0 +1,192 @@
+# ========================================================================================================
+# SUMMARY AND REQUIREMENTS
+# ========================================================================================================
+# This script processes baby name data from several 145 TXT files, aggregates information,
+# and prepares it for further analysis or export. 
+# Data was provided by the Social Security Administration (SSA) and was downloaded from data.gov. 
+# For more information about the data, go to: https://catalog.data.gov/dataset/baby-names-from-social-security-card-applications-national-data
+
+# ========================================================================================================
+# SESSION SETUP
+# ========================================================================================================
+
+# Libraries:
+from datetime import datetime
+import numpy as np
+import sqlite3
+import glob
+import re
+import os
+import pandas as pd
+import pytz
+import zipfile 
+from pathlib import Path
+
+current_dir = os.getcwd()  # used to get the current working directory
+
+username = os.getlogin()  # used to identify the user running the script
+current_dir = os.getcwd()  # used to get the current working directory
+
+# Date variables:
+timezone = pytz.timezone('America/New_York') #set timezone'
+system_date = datetime.now(timezone)  # get the current date and time
+due_date_str = "March 9, 2026 5:00PM"
+due_date = timezone.localize(datetime.strptime(due_date_str, "%B %d, %Y %I:%M%p")) # Convert due_date_str to datetime object and local timezone
+
+#Time calculations
+days_difference = (due_date - system_date).days # Calculate time until due date in days
+hours_difference = round((due_date - system_date).total_seconds() / 3600, 2) # Calculate time until due date in hours
+
+print("Username:", username)
+print("Machine name:", os.environ.get('COMPUTERNAME'))
+print(f"Working directory: {current_dir}")
+print(f"Last run date/time: {system_date.strftime('%Y-%m-%d %I:%M:%S %p %Z')}")
+
+if days_difference > 1:
+    print(f"Time remaining: {days_difference} days") #If days_difference is greater than 1 day, print days_difference with no hours
+elif days_difference == 1: 
+    print(f"Time remaining: {days_difference} day + {round(hours_difference -24,2)} hours") #If days_difference is exactly one day, print days_difference and "day" instead of "days"
+else:
+    print(f"Time remaining: 0 days + {round(hours_difference,2)} hours") #If less than 24 hours until due date/time, print "0 days" + hours remaining
+    
+# ======================================================================================================================
+# IMPORTING, PROCESSING, AND EXPORTING OF DATA
+# ======================================================================================================================
+
+print("\nData validation in progress....\n")
+
+dataframes = {} #Initialize dictionary to hold imported data
+missing_files = [] #Initialize list to hold names of missing files, if any
+validation_results = {} #Initialize dictionary to hold validation values
+validation_messages = [] #Initialize list of error information for exceptions/errors
+mismatch_count = 0 #Initialize counter variable for files/birth years not found in aggregated dataframe
+
+#Import each TXT file located in current_dir (working directory), create a column for 'year', reset the index so it starts at 1 instead of 0, and store each result in "dataframes" dictionary 
+for filename in os.listdir(current_dir):
+    if filename.startswith('yob') and filename.endswith('.txt'):
+        file_path = os.path.join(current_dir, filename)
+
+        year = filename[3:7]  #3: create column 'year' using last 3 characters of .TXT filename (e.g., "yob1880.txt" yields "1880")
+
+        df = pd.read_csv(file_path, names=["name", "sex", "count"], delimiter =',') 
+        df.reset_index(drop=True, inplace=True) #reset index
+        df.index += 1  #set index to start at 1 (personal preference).
+        df['year'] = year  #add a column called 'year' to the df and populate it with the birth year (derived from the filename)
+        
+        dataframes[year] = df  #year will be used as DataFrame key
+
+#Creating variables to be used for validation of imported/aggregated files 
+for year, df in dataframes.items():  
+    row_count = df.shape[0] # nuumber of rows from aggregated dataset, by birth year
+    distinct_names_count = df['name'].str.lower().nunique() # number of distinct names from aggregated dataset, by birth year
+    total_babies = int(df['count'].sum()) #convert numpy int to int
+    
+    validation_results[year] = {
+        "row_count": row_count, #number of rows per year/filee
+        "distinct_names_count": distinct_names_count, #number of distinct names per year/file
+        "total_babies": total_babies #total number of babies per year/file
+    }
+
+#Creating same variables for each file separately and comparing to the aggregregated set (validation_results).
+for filename in os.listdir(current_dir):
+    if filename.startswith('yob') and filename.endswith('.txt'):
+        file_path = os.path.join(current_dir, filename)
+        
+        individual_df = pd.read_csv(file_path, names=["name", "sex", "count"], delimiter=',') 
+        individual_df['year'] = filename.split('.')[0][-4:]
+        
+        # Calculate counts of expected values
+        expected_row_count = individual_df.shape[0]
+        expected_distinct_names_count = individual_df['name'].str.lower().nunique()  
+        expected_babies_count = int(individual_df['count'].sum())
+
+# Data validation process using loops, conditional logic, and created variables
+for filename in os.listdir(current_dir):
+    if filename.startswith('yob') and filename.endswith('.txt'):
+        file_path = os.path.join(current_dir, filename)
+
+        # Read individual files
+        individual_df = pd.read_csv(file_path, names=["name", "sex", "count"], delimiter=',')
+        individual_df['year'] = filename.split('.')[0][-4:]
+        individual_df['mismatch_ind'] = 0  # Initialize mismatch_ind
+
+        # Calculate expected counts
+        expected_row_count = individual_df.shape[0]
+        expected_distinct_names_count = individual_df['name'].str.lower().nunique()
+        expected_babies_count = int(individual_df['count'].sum())
+
+        year = individual_df['year'].iloc[0]
+
+        # Debugging prints
+        print(f"\nFile: {file_path}\nYear: {year}\nExpected Row Count: {expected_row_count}\nExpected Distinct Names Count: {expected_distinct_names_count}")
+
+        if (
+            year in validation_results and
+            (
+                validation_results[year]['row_count'] != expected_row_count or 
+                validation_results[year]['distinct_names_count'] != expected_distinct_names_count or 
+                validation_results[year]['total_babies'] != expected_babies_count
+            )
+        ) or (year not in validation_results and expected_row_count > 0):
+            print(f"Mismatches found for year {year}:")
+            mismatch_count += 1  #Increment the mismatch counter
+            individual_df.loc[individual_df['year'] == year, 'mismatch_ind'] = 1  # Set mismatch_ind to 1 if a year is missing or unexpected counts are found
+            
+            validation_messages.append(f"Validation failed for year {year}:") 
+            validation_messages.append(f"Expected Row Count: {expected_row_count}, Found: {validation_results[year]['row_count'] if year in validation_results else 'N/A'}")
+            validation_messages.append(f"Expected Distinct Names Count: {expected_distinct_names_count}, Found: {validation_results[year]['distinct_names_count'] if year in validation_results else 'N/A'}")
+            validation_messages.append(f"Expected Total Babies: {expected_babies_count}, Found: {validation_results[year]['total_babies'] if year in validation_results else 'N/A'}")
+            
+            print(individual_df[individual_df['year'] == year])      
+        
+        else:
+            print(f"\nNo mismatches for year {year}.\nUpdated dataframe (with mismatch indicator):\n")
+            individual_df_sorted = individual_df.sort_values(by=['mismatch_ind','count', 'year', 'sex','name'],ascending=[False,False, True, True,True])
+            print(individual_df)  # Print the updated DataFrame  
+
+if mismatch_count > 0:
+    print(f"\nTotal mismatches found: {mismatch_count}")
+    print("\n".join(validation_messages))
+    raise Exception("Errors found. Please review error information and try again.")
+
+else:
+    print("\nValidation passed for all birth years/files.\n")
+
+# Appending and merging data
+print("Merging total babies (per year/sex) with validated data. Please wait...\n")
+all_files_and_records = pd.concat(list(dataframes.values()), ignore_index=True) #append all dataframes by concatenating them into a list
+baby_names_totals = all_files_and_records.groupby(['year', 'sex'], as_index=False)['count'].sum() #sum(count) by birth year and sex
+baby_names_totals.rename(columns={'count': 'total_count'}, inplace=True) # Rename the total count column
+
+all_files_and_records_merge = all_files_and_records.merge(baby_names_totals, on=['year', 'sex'])
+all_files_and_records_merge['ratio'] = all_files_and_records_merge.apply(
+    lambda row: row['count'] / row['total_count'] if row['total_count'] > 0 else 0,
+    axis=1
+)
+
+all_babies_ranked = all_files_and_records_merge.sort_values(by=['year', 'sex', 'ratio', 'count'], ascending=[True, True, False, False]) #pre-sort records before deriving rank 
+all_babies_ranked['rank'] = all_babies_ranked.groupby(['year', 'sex']).cumcount() + 1
+
+print("Preview of data to be exported:")
+print("\nBaby Names (girls):")
+print(all_babies_ranked[all_babies_ranked['sex'] == 'F'].head(5))
+print("\nBaby Names (boys):")
+print(all_babies_ranked[all_babies_ranked['sex'] == 'M'].head(5))
+
+# Exporting data
+print("\nPreparing data to be exported. Please wait...\n")
+df_females = all_babies_ranked[(all_babies_ranked['year'] >= '1980') & (all_babies_ranked['sex'] == 'F')] #To account for Excel row limit (1,048,576 rows), filter split all_babies_ranked by sex and filter for birth year >= 1980
+df_females.reset_index(drop=True, inplace=True)
+
+df_males = all_babies_ranked[(all_babies_ranked['year'] >= '1980') & (all_babies_ranked['sex'] == 'M')] #To account for Excel row limit (1,048,576 rows), filter split all_babies_ranked by sex and filter for birth year >= 1980
+df_males.reset_index(drop=True, inplace=True)
+
+df_females = df_females[['year', 'sex','name', 'rank', 'ratio', 'count', 'total_count']]
+df_males = df_males[['year', 'sex','name', 'rank', 'ratio', 'count', 'total_count']]
+
+# Export to Excel
+print("Exporting (.xlsx) files to working directory. Please wait...\n")
+df_females.to_excel('df_females.xlsx', index=False)
+df_males.to_excel('df_males.xlsx', index=False)
+
+print("Excel files (df_females.xlsx and df_males.xlsx) exported to " + current_dir + "\n\nJob finished successfully")
